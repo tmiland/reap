@@ -133,16 +133,27 @@ def prune(
                 )
             setattr(moe, model_attrs["router"], router)
         else:
-            # prune fused experts, only tested for llama-4
-            moe.experts.gate_up_proj.data = moe.experts.gate_up_proj[
-                retained_expert_indicies
-            ]
-            moe.experts.down_proj.data = moe.experts.down_proj[retained_expert_indicies]
-            moe.num_experts = len(retained_expert_indicies)
-            moe.router.weight.data = moe.router.weight.data[retained_expert_indicies]
-            moe.router.out_features = len(retained_expert_indicies)
-            if hasattr(moe.router, "num_experts"):  # transformers >= 4.54+
-                moe.router.num_experts = len(retained_expert_indicies)
+            # prune fused experts (Llama4, Qwen4)
+            experts_mod = getattr(moe, model_attrs["experts"])
+            gate_up_proj = getattr(experts_mod, model_attrs["gate_proj"])
+            gate_up_proj.data = gate_up_proj[retained_expert_indicies]
+            down_proj = getattr(experts_mod, model_attrs["down_proj"])
+            down_proj.data = down_proj[retained_expert_indicies]
+            # Qwen4 keeps num_experts on the experts module; Llama4 on the block.
+            if hasattr(experts_mod, "num_experts"):
+                experts_mod.num_experts = len(retained_expert_indicies)
+            if hasattr(moe, "num_experts"):
+                moe.num_experts = len(retained_expert_indicies)
+            # router: Qwen4 exposes it as ``gate`` (model_attrs["router"]);
+            # Llama4 historically used ``router``.
+            router = getattr(moe, model_attrs["router"], None)
+            if router is None:
+                router = getattr(moe, "router")
+            router.weight.data = router.weight.data[retained_expert_indicies]
+            if hasattr(router, "out_features"):
+                router.out_features = len(retained_expert_indicies)
+            if hasattr(router, "num_experts"):  # transformers >= 4.54+
+                router.num_experts = len(retained_expert_indicies)
 
     # patch config and dump
     logger.info("Saving pruned model...")

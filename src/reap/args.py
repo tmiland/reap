@@ -562,6 +562,17 @@ class LayerwiseArgs:
             )
         },
     )
+    skip_ple: bool = field(
+        default=False,
+        metadata={
+            "help": (
+                "Exclude Qwen4 PLE/ngram layers from the calibration working set "
+                "(they are ~38 GiB and cannot fit on one GPU, and push the model "
+                "past available RAM). Use during observation; then run pruning "
+                "without this flag so the saved model keeps the PLE weights."
+            )
+        },
+    )
 
     
 @dataclass

@@ -292,6 +292,27 @@ def main():
         num_params = sum(p.numel() for p in model.parameters())
         logger.info(f"Total parameters: {num_params / 1e9:.2f}B")
 
+        # Qwen4's PLE (ngram) layer is ~38 GiB: it cannot fit on the 16 GiB GPU
+        # and pushes the full model beyond available RAM (severe swap thrashing).
+        # Expert pruning leaves its weights untouched, so exclude it from
+        # calibration and splice it back into the pruned model afterward.
+        skipped_ple = 0
+        if getattr(layerwise_args, "skip_ple", False):
+            for layer in getattr(getattr(model, "model", None), "layers", []):
+                if getattr(layer, "ple", None) is not None:
+                    layer.ple = None
+                    skipped_ple += 1
+        if skipped_ple:
+            cleanup_memory()
+            remaining = sum(p.numel() for p in model.parameters())
+            logger.warning(
+                "Excluded %d PLE/ngram layer(s) for calibration; working-set "
+                "params now %.2fB (from %.2fB). Re-inserted after pruning.",
+                skipped_ple,
+                remaining / 1e9,
+                num_params / 1e9,
+            )
+
         # Check for cached observer data
         if cached_data_path.exists() and not obs_args.overwrite_observations:
             logger.info(f"Loading cached observer data from {cached_data_path}")
@@ -354,19 +375,21 @@ def main():
             f"Pruned model already exists at {pruned_model_dir}. Skipping pruning."
         )
     else:
-        # Reload model on auto device for pruning
-        logger.info("Reloading model on GPU for pruning...")
-        if model is not None:
-            del model
-        cleanup_memory()
-
-        model = AutoModelForCausalLM.from_pretrained(
-            model_name,
-            device_map="auto",
-            torch_dtype="auto",
-            trust_remote_code=True,
-            local_files_only=True,
-        )
+        # Prune directly on the model already resident from the observation
+        # phase (the layerwise observer offloads each block back to CPU). This
+        # avoids re-materializing a 65-70GB fused-expert model and avoids
+        # device_map="auto" offloading it across GPU+CPU+disk; pruning is just
+        # tensor slicing and works fine on CPU.
+        if model is None:
+            logger.info("Loading model on CPU for pruning...")
+            model = AutoModelForCausalLM.from_pretrained(
+                model_name,
+                device_map="cpu",
+                torch_dtype="auto",
+                trust_remote_code=True,
+                local_files_only=True,
+                low_cpu_mem_usage=True,
+            )
 
         # Prune
         logger.info(f"Pruning model to {total_experts - n_experts_to_prune} experts...")

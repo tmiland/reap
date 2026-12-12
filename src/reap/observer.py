@@ -220,6 +220,11 @@ class MoETransformerObserverConfig(BaseTransformerObserverHookConfig):
     num_experts_attr_name: str = "num_experts"
     top_k_attr_name: str = "top_k"
     fused_experts: bool = False
+    # Selects how per-expert activations are computed for fused-expert models.
+    # None -> legacy Llama4-style path (module.experts(routed_in) returns stacked
+    # outputs). "qwen4" -> Qwen4 fused 3D tensors (gate_up_proj/down_proj) with a
+    # router that returns (router_logits, router_scores, router_indices).
+    fused_experts_variant: Optional[str] = None
     distance_measure: str = "angular"
     renormalize_router_weights: bool = False
     record_pruning_metrics_only: bool = False
@@ -328,7 +333,13 @@ class MoETransformerObserver(BaseTransformerObserver):
 
         @torch.no_grad()
         def _hook_fn(module, args, output):
-            if not len(output) >= 2:
+            # Qwen4's MoE block returns a single tensor (not a tuple), so the
+            # tuple-length guard only applies to the Llama4/legacy fused paths
+            # and the loop-based path.
+            if (
+                self.hook_config.fused_experts_variant != "qwen4"
+                and not len(output) >= 2
+            ):
                 raise ValueError(
                     f"Expected output of module {module.__class__.__name__} at layer "
                     f"{layer_number} to be a tuple of at least length 2, got {len(output)}."
@@ -351,25 +362,47 @@ class MoETransformerObserver(BaseTransformerObserver):
             activations = torch.zeros((num_experts, *flat_input.shape), device=device)
 
             if self.hook_config.fused_experts:
-                _, router_scores = output  # (num_experts, total_tokens)
-                router_logits = module.router(flat_input)  # (total_tokens, num_experts)
-                _, selected_experts = torch.topk(router_logits, top_k, dim=-1)
-                selected_experts = selected_experts.to(device)
-                router_indices = (
-                    torch.arange(batch_size * sequence_length, device=device)
-                    .view(1, -1)
-                    .expand(router_scores.size(0), -1)
-                )
-                router_indices = router_indices.reshape(-1, 1).expand(-1, hidden_dim)
-                routed_in = torch.gather(
-                    input=flat_input,
-                    dim=0,
-                    index=router_indices,
-                ).to(device)
-                # we do not apply router_scores
-                # record unweighted activations for all experts
-                routed_out = module.experts(routed_in)
-                activations = routed_out.view(num_experts, *flat_input.shape)
+                if self.hook_config.fused_experts_variant == "qwen4":
+                    # Qwen4 fused experts: the router is ``module.gate`` and returns
+                    # (router_logits, router_scores, router_indices). Experts are
+                    # stored as fused 3D tensors (gate_up_proj [E, 2I, H] and
+                    # down_proj [E, H, I]), so per-expert activations are computed
+                    # directly from the weights instead of calling a stacked module.
+                    router_logits, _, selected_experts = module.gate(flat_input)
+                    selected_experts = selected_experts.to(device)
+                    activations = torch.empty(
+                        (num_experts, *flat_input.shape),
+                        device=device,
+                        dtype=flat_input.dtype,
+                    )
+                    for expert_idx in range(num_experts):
+                        gate, up = torch.nn.functional.linear(
+                            flat_input, module.experts.gate_up_proj[expert_idx]
+                        ).chunk(2, dim=-1)
+                        expert_hidden = module.experts.act_fn(gate) * up
+                        activations[expert_idx] = torch.nn.functional.linear(
+                            expert_hidden, module.experts.down_proj[expert_idx]
+                        )
+                else:
+                    _, router_scores = output  # (num_experts, total_tokens)
+                    router_logits = module.router(flat_input)  # (total_tokens, num_experts)
+                    _, selected_experts = torch.topk(router_logits, top_k, dim=-1)
+                    selected_experts = selected_experts.to(device)
+                    router_indices = (
+                        torch.arange(batch_size * sequence_length, device=device)
+                        .view(1, -1)
+                        .expand(router_scores.size(0), -1)
+                    )
+                    router_indices = router_indices.reshape(-1, 1).expand(-1, hidden_dim)
+                    routed_in = torch.gather(
+                        input=flat_input,
+                        dim=0,
+                        index=router_indices,
+                    ).to(device)
+                    # we do not apply router_scores
+                    # record unweighted activations for all experts
+                    routed_out = module.experts(routed_in)
+                    activations = routed_out.view(num_experts, *flat_input.shape)
 
             else:  # loop based MoE execution
                 # ernie returns combined_output, combine_weights, router_loss, gate_logits
@@ -524,6 +557,16 @@ class Glm44MoEObserverHookConfig(MoETransformerObserverConfig):
     fused_experts: bool = False
 
 
+@dataclass
+class Qwen4MoEObserverHookConfig(MoETransformerObserverConfig):
+    module_class_name_to_hook_regex: Optional[str] = "Qwen4MoeTextSparseMoeBlock"
+    # Qwen4's router is ``module.gate``; it exposes num_experts/top_k.
+    num_experts_attr_name: str = "gate.num_experts"
+    top_k_attr_name: str = "gate.top_k"
+    fused_experts: bool = True
+    fused_experts_variant: str = "qwen4"
+
+
 OBSERVER_CONFIG_REGISTRY = {
     "Qwen3MoeForCausalLM": Qwen3MoEObserverHookConfig,
     "NonUniformQwen3MoeForCausalLM": Qwen3MoEObserverHookConfig,
@@ -533,4 +576,5 @@ OBSERVER_CONFIG_REGISTRY = {
     "Ernie4_5_MoEForCausalLM": Ernie4_5MoEObserverHookConfig,
     "Ernie4_5_MoeForCausalLM": Ernie4_5MoEObserverHookConfig,
     "Glm4MoeForCausalLM": Glm44MoEObserverHookConfig,
+    "Qwen4MoeForCausalLM": Qwen4MoEObserverHookConfig,
 }

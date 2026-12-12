@@ -18,6 +18,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 import gc
 import inspect
 import logging
+import os
 import pathlib
 
 import torch
@@ -143,7 +144,10 @@ class LayerwiseMoEObserver:
     - max_activations: Maximum activation magnitude per expert
     """
 
-    _REPLAY_KWARG_DROP_KEYS = {"past_key_value", "past_key_values"}
+    # ``cache`` is the modern (Qwen4/HF) KV/conv cache. Replaying a captured
+    # cache keeps large per-block GPU state alive and leaks it; a plain
+    # full-sequence forward does not need it.
+    _REPLAY_KWARG_DROP_KEYS = {"past_key_value", "past_key_values", "cache"}
     _REPLAY_KWARG_FORCED_VALUES = {
         "use_cache": False,
         "output_attentions": False,
@@ -169,7 +173,9 @@ class LayerwiseMoEObserver:
         """
         self.model = model
         self.hook_config = hook_config
-        self._memory_cleanup_freq = 4
+        # Clean up every batch: GPU tensors held by reference cycles were
+        # accumulating (~0.9 GiB/block) and OOM-ing the card on long runs.
+        self._memory_cleanup_freq = 1
 
         # Auto-detect decoder blocks if not provided
         self.block_names = block_names or find_decoder_blocks(self.model)
@@ -258,6 +264,31 @@ class LayerwiseMoEObserver:
 
             current_device = safe_get_device(block)
             if current_device != device:
+                # Skip blocks that cannot fit on the target GPU (e.g., Qwen4's
+                # 38 GiB ngram/PLE layer). A partial `to(device)` leaves the
+                # block on mixed devices and breaks the forward pass, so keep
+                # oversized blocks fully on CPU instead.
+                if device != "cpu" and torch.cuda.is_available():
+                    block_bytes = sum(
+                        p.numel() * p.element_size() for p in block.parameters()
+                    ) + sum(b.numel() * b.element_size() for b in block.buffers())
+                    _dev_idx = 0
+                    if ":" in str(device):
+                        try:
+                            _dev_idx = int(str(device).split(":")[-1])
+                        except ValueError:
+                            _dev_idx = 0
+                    free_bytes, _ = torch.cuda.mem_get_info(_dev_idx)
+                    if block_bytes > free_bytes * 0.9:
+                        logger.warning(
+                            "Block %s (%.1f GiB) does not fit on %s (%.1f GiB "
+                            "free); keeping it on CPU.",
+                            block_idx,
+                            block_bytes / 2**30,
+                            device,
+                            free_bytes / 2**30,
+                        )
+                        return safe_get_device(block)
                 block.to(device)
                 logger.debug(
                     "Moved block %s from %s to %s",
@@ -286,7 +317,16 @@ class LayerwiseMoEObserver:
 
         self._offload_current_block()
 
-        target_device = "cuda" if torch.cuda.is_available() else "cpu"
+        # Default to the *second* GPU when present so we don't contend with the
+        # desktop compositor (which lives on cuda:0). Override with
+        # REAP_CALIB_DEVICE if needed.
+        if torch.cuda.device_count() > 1:
+            default_device = "cuda:1"
+        elif torch.cuda.is_available():
+            default_device = "cuda"
+        else:
+            default_device = "cpu"
+        target_device = os.environ.get("REAP_CALIB_DEVICE", default_device)
         final_device = self._move_block(block, block_idx, target_device)
 
         self.currently_loaded_block_idx = block_idx
@@ -294,7 +334,15 @@ class LayerwiseMoEObserver:
         return final_device
 
     def _offload_current_block(self) -> None:
-        """Offload the current block to CPU and release memory."""
+        """Discard the current block after processing to free memory.
+
+        Each block is processed exactly once, so it is never needed again.
+        Copying it back to CPU RAM (``block.to("cpu")``) would accumulate the
+        entire model in anonymous RAM as blocks are processed — which exceeds
+        physical memory and thrashes swap, freezing the desktop. Instead free
+        the block's storages (move to meta). Untouched blocks keep their
+        file-backed mmap pages, which are evictable under memory pressure.
+        """
         block_idx = self.currently_loaded_block_idx
         if block_idx < 0:
             return
@@ -303,7 +351,7 @@ class LayerwiseMoEObserver:
 
         try:
             if block is not None:
-                self._move_block(block, block_idx, "cpu")
+                block.to_empty(device="meta")
         finally:
             self.currently_loaded_block_idx = -1
             cleanup_memory(synchronize=False)
@@ -629,6 +677,19 @@ class LayerwiseMoEObserver:
             if valid_token_mask is not None:
                 # Flatten to [batch_size * seq_len]
                 valid_token_mask = valid_token_mask.reshape(-1)
+                num_tokens = flat_input.shape[0]
+                if valid_token_mask.numel() != num_tokens:
+                    # Qwen4's model sequence includes prepended ngram-context
+                    # positions while the MoE block input does not; align the
+                    # mask to the block's token count.
+                    if valid_token_mask.numel() > num_tokens:
+                        valid_token_mask = valid_token_mask[-num_tokens:]
+                    else:
+                        valid_token_mask = torch.nn.functional.pad(
+                            valid_token_mask,
+                            (num_tokens - valid_token_mask.numel(), 0),
+                            value=True,
+                        )
 
         # Initialize state for this block if needed
         if block_idx not in self.state:
@@ -660,24 +721,45 @@ class LayerwiseMoEObserver:
             return router_logits
 
         if self.hook_config.fused_experts:
-            # Fused experts (e.g., Llama-4)
-            router_logits = extract_router_logits(moe_module.router, flat_input)
-            _, selected_experts = torch.topk(router_logits, top_k, dim=-1)
-            selected_experts = selected_experts.to(device)
+            if getattr(self.hook_config, "fused_experts_variant", None) == "qwen4":
+                # Qwen4: router is ``moe_module.gate``, returning
+                # (router_logits, router_scores, router_indices). Experts are
+                # fused 3D tensors (gate_up_proj [E, 2I, H], down_proj [E, H, I]),
+                # so per-expert activations are computed directly from the weights.
+                router_logits, _, selected_experts = moe_module.gate(flat_input)
+                selected_experts = selected_experts.to(device)
+                activations = torch.empty(
+                    (num_experts, *flat_input.shape),
+                    device=device,
+                    dtype=flat_input.dtype,
+                )
+                for expert_idx in range(num_experts):
+                    gate, up = torch.nn.functional.linear(
+                        flat_input, moe_module.experts.gate_up_proj[expert_idx]
+                    ).chunk(2, dim=-1)
+                    expert_hidden = moe_module.experts.act_fn(gate) * up
+                    activations[expert_idx] = torch.nn.functional.linear(
+                        expert_hidden, moe_module.experts.down_proj[expert_idx]
+                    )
+            else:
+                # Fused experts (e.g., Llama-4)
+                router_logits = extract_router_logits(moe_module.router, flat_input)
+                _, selected_experts = torch.topk(router_logits, top_k, dim=-1)
+                selected_experts = selected_experts.to(device)
 
-            router_indices = (
-                torch.arange(batch_size * sequence_length, device=device)
-                .view(1, -1)
-                .expand(num_experts, -1)
-            )
-            router_indices = router_indices.reshape(-1, 1).expand(-1, hidden_dim)
-            routed_in = torch.gather(
-                input=flat_input,
-                dim=0,
-                index=router_indices,
-            ).to(device)
-            routed_out = moe_module.experts(routed_in)
-            activations = routed_out.view(num_experts, *flat_input.shape)
+                router_indices = (
+                    torch.arange(batch_size * sequence_length, device=device)
+                    .view(1, -1)
+                    .expand(num_experts, -1)
+                )
+                router_indices = router_indices.reshape(-1, 1).expand(-1, hidden_dim)
+                routed_in = torch.gather(
+                    input=flat_input,
+                    dim=0,
+                    index=router_indices,
+                ).to(device)
+                routed_out = moe_module.experts(routed_in)
+                activations = routed_out.view(num_experts, *flat_input.shape)
         else:
             # Loop-based MoE execution
             # First, we need to get router logits by doing a forward pass
