@@ -864,19 +864,26 @@ class LayerwiseMoEObserver:
                 # so per-expert activations are computed directly from the weights.
                 router_logits, _, selected_experts = moe_module.gate(flat_input)
                 selected_experts = selected_experts.to(device)
-                activations = torch.empty(
-                    (num_experts, *flat_input.shape),
-                    device=device,
-                    dtype=flat_input.dtype,
-                )
+                # Build per-expert activations into a list, then stack them.
+                # The previous in-place index-put (activations[idx] = ...)
+                # dispatches to _cuda_scatter_fill_internal_kernel<TensorAssign>,
+                # which throws HSA_STATUS_ERROR_EXCEPTION (0x1016) on this GPU
+                # mid-run — a sticky error that poisons the whole CUDA context.
+                # torch.stack uses a different kernel path and avoids the
+                # scatter/gather kernel entirely, with identical semantics.
+                expert_activations = []
                 for expert_idx in range(num_experts):
                     gate, up = torch.nn.functional.linear(
                         flat_input, moe_module.experts.gate_up_proj[expert_idx]
                     ).chunk(2, dim=-1)
                     expert_hidden = moe_module.experts.act_fn(gate) * up
-                    activations[expert_idx] = torch.nn.functional.linear(
-                        expert_hidden, moe_module.experts.down_proj[expert_idx]
+                    expert_activations.append(
+                        torch.nn.functional.linear(
+                            expert_hidden, moe_module.experts.down_proj[expert_idx]
+                        )
                     )
+                activations = torch.stack(expert_activations, dim=0)
+                del expert_activations
             else:
                 # Fused experts (e.g., Llama-4)
                 router_logits = extract_router_logits(moe_module.router, flat_input)
