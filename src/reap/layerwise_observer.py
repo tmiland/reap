@@ -162,6 +162,7 @@ class LayerwiseMoEObserver:
         model: nn.Module,
         hook_config: MoETransformerObserverConfig,
         block_names: Optional[List[str]] = None,
+        model_path: Optional[str] = None,
     ):
         """
         Initialize the layerwise (blockwise) MoE observer.
@@ -170,9 +171,18 @@ class LayerwiseMoEObserver:
             model: The PyTorch MoE model to observe
             hook_config: Configuration for hooks (contains MoE-specific settings)
             block_names: List of transformer block names. Auto-detected if None.
+            model_path: Path to the model's weights (for re-materializing blocks
+                from disk when a batch group re-processes an offloaded block).
         """
         self.model = model
         self.hook_config = hook_config
+        self._model_path = model_path
+        if self._model_path is None:
+            cfg = getattr(model, "config", None)
+            self._model_path = (
+                getattr(cfg, "_name_or_path", None)
+                or getattr(cfg, "name_or_path", None)
+            )
         # Clean up every batch: GPU tensors held by reference cycles were
         # accumulating (~0.9 GiB/block) and OOM-ing the card on long runs.
         self._memory_cleanup_freq = 1
@@ -255,12 +265,18 @@ class LayerwiseMoEObserver:
         """
         try:
             if has_meta_tensors(block):
-                logger.debug(
-                    "Block %s has meta tensors, skipping move to %s",
-                    block_idx,
-                    device,
-                )
-                return safe_get_device(block)
+                # A block can be stranded on meta by _offload_current_block
+                # when batch groups re-process it. Re-materialize its weights
+                # from the safetensors on disk before attempting the move.
+                self._rematerialize_block(block, block_idx)
+                if has_meta_tensors(block):
+                    logger.debug(
+                        "Block %s still has meta tensors after rematerialize; "
+                        "skipping move to %s",
+                        block_idx,
+                        device,
+                    )
+                    return safe_get_device(block)
 
             current_device = safe_get_device(block)
             if current_device != device:
@@ -342,6 +358,12 @@ class LayerwiseMoEObserver:
         physical memory and thrashes swap, freezing the desktop. Instead free
         the block's storages (move to meta). Untouched blocks keep their
         file-backed mmap pages, which are evictable under memory pressure.
+
+        NOTE: this assumption ("processed exactly once") only holds for a
+        single-pass run. When ``batch_group_size`` splits the calibration into
+        multiple groups, every block is re-processed per group, and a block
+        stranded on meta must be re-materialized from disk before its next use
+        — see ``_rematerialize_block``.
         """
         block_idx = self.currently_loaded_block_idx
         if block_idx < 0:
@@ -355,6 +377,120 @@ class LayerwiseMoEObserver:
         finally:
             self.currently_loaded_block_idx = -1
             cleanup_memory(synchronize=False)
+
+    def _rematerialize_block(self, block: nn.Module, block_idx: int) -> None:
+        """Re-fill a block's meta tensors from the model's safetensors on disk.
+
+        ``_offload_current_block`` strands a block on meta (``to_empty``) on the
+        assumption it is never needed again. That holds for a single-pass run,
+        but ``batch_group_size`` splits the calibration into multiple groups,
+        each re-processing every block — so a block seen in group 2+ is found
+        on meta: parameters carry the right shape/dtype but no storage, and a
+        forward pass through them raises ``Tensor on device meta is not on the
+        expected device``. This re-reads the block's weights from the
+        safetensors shards and re-assigns them via
+        ``load_state_dict(assign=True)``, reading one shard at a time so only
+        a single shard (~3.8 GiB) is resident while rematerializing.
+        """
+        if self._model_path is None:
+            raise RuntimeError(
+                "Cannot rematerialize block %s: no model path available. Pass "
+                "model_path to LayerwiseMoEObserver or ensure the model config "
+                "carries _name_or_path." % block_idx
+            )
+
+        # Resolve the block's real dotted path within the model.
+        real_path = None
+        for name, mod in self.model.named_modules():
+            if mod is block:
+                real_path = name
+                break
+        if real_path is None:
+            raise RuntimeError(
+                "Could not resolve the real module path for block %s." % block_idx
+            )
+
+        # Bridge the module path to the safetensors key prefix. Qwen4 nests
+        # decoder blocks under ``model.language_model.layers.N`` while the
+        # module path is ``model.layers.N`` — insert ``language_model.`` after
+        # the leading ``model.``.
+        head, rest = real_path.split(".", 1)
+        sf_prefix = head + ".language_model." + rest + "."
+
+        # Cache the safetensors weight_map (key -> shard filename).
+        if getattr(self, "_sf_weight_map", None) is None:
+            import json
+
+            index_path = (
+                pathlib.Path(self._model_path) / "model.safetensors.index.json"
+            )
+            with open(index_path) as fh:
+                self._sf_weight_map = json.load(fh)["weight_map"]
+        weight_map = self._sf_weight_map
+
+        from safetensors.torch import load_file
+
+        # Group the block's params by the shard each one lives in, so each
+        # shard is read exactly once.
+        shard_entries: Dict[str, List[Tuple[str, str]]] = {}
+        missing: List[str] = []
+        for name, _ in block.named_parameters():
+            key = sf_prefix + name
+            shard = weight_map.get(key)
+            if shard is None:
+                missing.append(name)
+            else:
+                shard_entries.setdefault(shard, []).append((name, key))
+
+        n_loaded = sum(len(entries) for entries in shard_entries.values())
+        if missing:
+            logger.warning(
+                "Block %s: %d/%d params have no safetensors key (e.g. %s); "
+                "they remain on meta.",
+                block_idx,
+                len(missing),
+                len(missing) + n_loaded,
+                missing[:3],
+            )
+
+        # Build a state_dict shard-by-shard: read one shard, reference its
+        # tensors, then free the shard so only one is resident at a time.
+        state_dict: Dict[str, torch.Tensor] = {}
+        for shard, entries in shard_entries.items():
+            shard_path = str(pathlib.Path(self._model_path) / shard)
+            tensors = load_file(shard_path)
+            for name, key in entries:
+                state_dict[name] = tensors[key]
+            del tensors
+            cleanup_memory(synchronize=False)
+
+        # Re-assign the loaded weights into the block's (meta) parameters.
+        block.load_state_dict(state_dict, assign=True, strict=False)
+        del state_dict
+        cleanup_memory(synchronize=False)
+
+        logger.info(
+            "Rematerialized block %s from safetensors (%d params).",
+            block_idx,
+            n_loaded,
+        )
+
+    def _check_gpu_error(self, context: str) -> None:
+        """Fail fast if a prior HIP/CUDA op left a sticky error on the queue.
+
+        HIP errors are asynchronous and sticky: once the queue aborts (e.g. a
+        hardware exception in a kernel), later ops fail. Synchronizing surfaces
+        the pending error as a RuntimeError so the run stops instead of spinning
+        on a dead GPU.
+        """
+        if not torch.cuda.is_available():
+            return
+        try:
+            torch.cuda.synchronize()
+        except RuntimeError as exc:
+            raise RuntimeError(
+                f"{context}: HIP/CUDA error surfaced: {exc}"
+            ) from exc
 
     def _capture_first_block_inputs(self, data_batches: List[torch.Tensor]):
         """
@@ -865,6 +1001,8 @@ class LayerwiseMoEObserver:
 
                 if batch_idx % self._memory_cleanup_freq == 0:
                     cleanup_memory(synchronize=False)
+
+                self._check_gpu_error(f"block {block_idx}, batch {batch_idx}")
 
             if block_idx < len(self.blocks) - 1:
                 self.replay_cache.replace_inputs(block_outputs)

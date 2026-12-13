@@ -175,7 +175,10 @@ def record_activations_layerwise(
         record_pruning_metrics_only=obs_args.record_pruning_metrics_only,
     )
 
-    # Create layerwise observer
+    # Create layerwise observer. model_path is omitted: the observer falls
+    # back to model.config._name_or_path, which from_pretrained sets to the
+    # loaded checkpoint path — the same directory that holds the safetensors
+    # shards _rematerialize_block reads from.
     observer = LayerwiseMoEObserver(
         model=model,
         hook_config=hook_config,
