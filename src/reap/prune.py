@@ -34,7 +34,7 @@ from reap.cluster import (
 )
 from reap.model_util import get_moe, assert_merge, MODEL_ATTRS, patched_model_map, get_super_expert_indices
 from reap.eval import run_evaluate
-from reap.metrics import build_expert_gram_matrix, doptimal_weighted_select
+from reap.metrics import build_expert_gram_matrix, doptimal_weighted_select, compute_aimer_scores
 import shutil
 
 logger = logging.getLogger(__name__)
@@ -105,6 +105,12 @@ def prune(
                     observer_data[layer]["routed_characteristic_activation"][i], dim=-1
                 ).sum()
             _, experts_to_prune = torch.topk(ean, n_experts_to_prune, largest=False)
+        elif prune_args.prune_method == "aimer":
+            # AIMER: calibration-free, computed from model weights directly.
+            # Score = mean(|w|) / RMS(w) per expert; higher = more uniform = keep.
+            moe = get_moe(model, layer)
+            aimer_scores = compute_aimer_scores(moe, model_attrs)
+            _, experts_to_prune = torch.topk(aimer_scores, n_experts_to_prune, largest=False)
         else:
             prune_method = prune_args.prune_method
             if prune_method == "frequency":

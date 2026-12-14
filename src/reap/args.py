@@ -499,7 +499,8 @@ class PruneArgs:
                 "reap",
                 "reap_l2",
                 "gld_reap",
-                "max_activations"
+                "max_activations",
+                "aimer"
             ]
         },
     )

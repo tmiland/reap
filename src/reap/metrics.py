@@ -350,3 +350,70 @@ def doptimal_weighted_select(
             remaining.discard(best_idx)
 
     return torch.tensor(selected, dtype=torch.long)
+
+
+# --- AIMER: Calibration-Free Task-Agnostic MoE Pruning ---
+
+
+def _extract_weight_tensor(obj):
+    """Extract a tensor from a parameter wrapper (handles .data or direct tensor)."""
+    if hasattr(obj, "data"):
+        return obj.data
+    if isinstance(obj, torch.Tensor):
+        return obj
+    # Fallback: try common attribute names
+    for attr in ("weight", "weights", "_parameters"):
+        if hasattr(obj, attr):
+            val = getattr(obj, attr)
+            if isinstance(val, torch.Tensor):
+                return val
+    raise TypeError(f"Cannot extract tensor from {type(obj)}: {obj}")
+
+
+def compute_aimer_scores(moe, model_attrs: dict) -> torch.Tensor:
+    """Compute AIMER (Absolute Mean over RMS Importance) scores per expert.
+
+    Calibration-free criterion from the AIMER paper (ZongfangLiu/AIMER):
+    ranks experts by weight-distribution uniformity. For each expert, the
+    score is mean(|w|) / RMS(w) across all projection weights (gate, up, down).
+    Higher score = more uniform weights = more important (keep).
+
+    This requires NO calibration data — computed purely from pretrained weights.
+
+    Args:
+        moe: the MoE block (e.g. model.model.layers[layer].mlp)
+        model_attrs: MODEL_ATTRS entry for this model class (from model_util)
+
+    Returns:
+        (num_experts,) float tensor of AIMER scores (higher = keep)
+    """
+    experts_mod = getattr(moe, model_attrs["experts"])
+    gate_up_obj = getattr(experts_mod, model_attrs["gate_proj"])
+    down_obj = getattr(experts_mod, model_attrs["down_proj"])
+
+    gate_up_w = _extract_weight_tensor(gate_up_obj).float()
+    down_w = _extract_weight_tensor(down_obj).float()
+
+    num_experts = gate_up_w.shape[0]
+    scores = torch.zeros(num_experts, device=gate_up_w.device, dtype=torch.float32)
+
+    for i in range(num_experts):
+        # Flatten all weights for expert i across projections
+        gu = gate_up_w[i].flatten()
+        dn = down_w[i].flatten()
+        all_w = torch.cat([gu, dn])
+
+        numel = all_w.numel()
+        if numel == 0:
+            continue
+
+        abs_sum = all_w.abs().sum()
+        l2_sq = (all_w * all_w).sum()
+
+        mean_abs = abs_sum / numel
+        rms = (l2_sq / numel).sqrt()
+
+        # AIMER score = mean_abs / RMS; by Cauchy-Schwarz this is in [0, 1]
+        scores[i] = (mean_abs / rms) if rms > 0 else 0.0
+
+    return scores
