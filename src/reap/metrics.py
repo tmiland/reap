@@ -284,3 +284,69 @@ class OnlineStatsTracker:
         self.mean = t
         # End Kahan Summation
         self.count = updated_count
+
+
+# --- DO-ACP: D-optimal selection on Gram matrix, weighted by ACP ---
+
+
+def build_expert_gram_matrix(characteristic_activation: torch.Tensor) -> torch.Tensor:
+    """Build expert-output Gram matrix from per-expert characteristic activations.
+
+    G_ij = <ca_i, ca_j> (inner product). Shifted to be positive-definite for logdet.
+
+    Args:
+        characteristic_activation: (num_experts, hidden_dim) per-expert characteristic activation
+    Returns:
+        (num_experts, num_experts) positive-definite Gram matrix
+    """
+    gram = characteristic_activation @ characteristic_activation.T
+    gram = gram - gram.min()
+    gram = gram + torch.eye(
+        gram.shape[0], dtype=gram.dtype, device=gram.device
+    ) * gram.max() * 1e-3
+    return gram
+
+
+def doptimal_weighted_select(
+    gram: torch.Tensor,
+    acp: torch.Tensor,
+    k: int,
+) -> torch.Tensor:
+    """D-optimal greedy selection on Gram matrix, weighted by ACP importance.
+
+    DO-ACP (gld_reap): select k experts that are both important (high ACP) and
+    diverse (maximize log-det of the Gram submatrix). Greedy: iteratively add the
+    expert maximizing the weighted log-det gain.
+
+    Args:
+        gram: (num_experts, num_experts) positive-definite Gram matrix
+        acp: (num_experts,) ACP/importance scores (higher = more important)
+        k: number of experts to retain
+    Returns:
+        (k,) indices of retained experts
+    """
+    n = gram.shape[0]
+    k = min(k, n)
+    acp_min, acp_max = acp.min(), acp.max()
+    acp_norm = (acp - acp_min) / (acp_max - acp_min + 1e-12)
+
+    selected: list[int] = []
+    remaining = set(range(n))
+
+    for _ in range(k):
+        best_idx, best_gain = -1, -float("inf")
+        for i in remaining:
+            trial = selected + [i]
+            sub = gram[trial][:, trial]
+            sign, logdet = torch.linalg.slogdet(sub)
+            if sign.item() <= 0:
+                continue
+            # Weighted gain: prefer high-ACP experts, but also diverse (log-det)
+            gain = logdet.item() * (0.5 + 0.5 * acp_norm[i].item())
+            if gain > best_gain:
+                best_gain, best_idx = gain, i
+        if best_idx >= 0:
+            selected.append(best_idx)
+            remaining.discard(best_idx)
+
+    return torch.tensor(selected, dtype=torch.long)

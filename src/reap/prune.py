@@ -34,6 +34,7 @@ from reap.cluster import (
 )
 from reap.model_util import get_moe, assert_merge, MODEL_ATTRS, patched_model_map, get_super_expert_indices
 from reap.eval import run_evaluate
+from reap.metrics import build_expert_gram_matrix, doptimal_weighted_select
 import shutil
 
 logger = logging.getLogger(__name__)
@@ -81,7 +82,23 @@ def prune(
 
     for layer in tqdm(observer_data, "Pruning layers..."):
         num_experts = observer_data[layer]["expert_frequency"].shape[0]
-        if prune_args.prune_method == "ean_ca":
+        if prune_args.prune_method == "gld_reap":
+            # DO-ACP: D-optimal selection on Gram matrix, weighted by ACP
+            ca = observer_data[layer]["routed_characteristic_activation"]
+            if hasattr(ca, "mean"):
+                ca = ca.mean
+            acp = observer_data[layer]["reap"]
+            if hasattr(acp, "mean"):
+                acp = acp.mean
+            gram = build_expert_gram_matrix(ca)
+            n_keep = num_experts - n_experts_to_prune
+            retained = doptimal_weighted_select(gram, acp, n_keep)
+            retained_set = set(retained.tolist())
+            experts_to_prune = torch.tensor(
+                [i for i in range(num_experts) if i not in retained_set],
+                dtype=torch.long,
+            )
+        elif prune_args.prune_method == "ean_ca":
             ean = torch.zeros(num_experts, device=model.device, dtype=torch.float32)
             for i in range(num_experts):
                 ean[i] = torch.linalg.norm(

@@ -20,6 +20,7 @@ import inspect
 import logging
 import os
 import pathlib
+import sys
 
 import torch
 import torch.nn as nn
@@ -784,6 +785,14 @@ class LayerwiseMoEObserver:
         batch_size, sequence_length, hidden_dim = input_hidden_states.shape
         flat_input = input_hidden_states.view(-1, hidden_dim)
 
+        # DEBUG: Check input hidden states for NaN
+        import os
+        if os.environ.get("REAP_DEBUG_NAN"):
+            if torch.isnan(input_hidden_states).any():
+                print(f"WARNING: input_hidden_states have NaN entering block {block_idx}", file=sys.stderr)
+            if torch.isnan(flat_input).any():
+                print(f"WARNING: flat_input has NaN entering block {block_idx}", file=sys.stderr)
+
         # Create valid token mask from attention mask
         # This filters out padding tokens from metric computation
         valid_token_mask = None
@@ -884,6 +893,13 @@ class LayerwiseMoEObserver:
                     )
                 activations = torch.stack(expert_activations, dim=0)
                 del expert_activations
+                # DEBUG: Check activations for NaN
+                import os
+                if os.environ.get("REAP_DEBUG_NAN"):
+                    if torch.isnan(activations).any():
+                        print(f"WARNING: activations have NaN in block {block_idx}", file=sys.stderr)
+                    if torch.isnan(router_logits).any():
+                        print(f"WARNING: router_logits have NaN in block {block_idx}", file=sys.stderr)
             else:
                 # Fused experts (e.g., Llama-4)
                 router_logits = extract_router_logits(moe_module.router, flat_input)
@@ -1139,12 +1155,47 @@ class LayerwiseMoEObserver:
         logger.info(f"Completed processing all {len(self.blocks)} blocks")
         return self.report_state()
 
+    def _find_last_complete_group(
+        self, save_path: pathlib.Path, num_blocks: int
+    ) -> Optional[int]:
+        """Return the index of the highest batch group whose every block has a saved metrics file."""
+        if not save_path.exists():
+            return None
+        last_complete = None
+        for group_dir in sorted(save_path.glob("group_*")):
+            if not group_dir.is_dir():
+                continue
+            try:
+                group_idx = int(group_dir.name.split("_")[1])
+            except (IndexError, ValueError):
+                continue
+            if all(
+                (group_dir / f"block_{block_idx:03d}_metrics.pt").exists()
+                for block_idx in range(num_blocks)
+            ):
+                last_complete = group_idx
+        return last_complete
+
+    def _load_group_state(self, save_path: pathlib.Path, group_idx: int) -> None:
+        """Load per-block saved state for a completed group into self.state (resume)."""
+        group_dir = save_path / f"group_{group_idx:03d}"
+        loaded = 0
+        for block_idx in range(len(self.blocks)):
+            block_path = group_dir / f"block_{block_idx:03d}_metrics.pt"
+            if block_path.exists():
+                self.state[block_idx] = torch.load(
+                    block_path, map_location="cpu", weights_only=False
+                )
+                loaded += 1
+        logger.info("Loaded resume state for %s blocks from %s", loaded, group_dir)
+
     @torch.inference_mode()
     def record_all_blocks(
         self,
         data_batches: List[torch.Tensor],
         save_path: Optional[pathlib.Path] = None,
         batch_group_size: Optional[int] = None,
+        resume: bool = False,
     ) -> Dict[int, Dict[str, Any]]:
         """
         Process all blocks sequentially, optionally in groups of batches.
@@ -1172,7 +1223,22 @@ class LayerwiseMoEObserver:
             batch_group_size,
         )
 
+        start_group_idx = 0
+        if resume and save_path is not None:
+            resume_group = self._find_last_complete_group(save_path, len(self.blocks))
+            if resume_group is not None:
+                self._load_group_state(save_path, resume_group)
+                start_group_idx = resume_group + 1
+                logger.info(
+                    "Resuming after complete group %s/%s; loaded saved state for %s blocks",
+                    resume_group + 1,
+                    total_groups,
+                    len(self.blocks),
+                )
+
         for group_idx, start in enumerate(range(0, len(data_batches), batch_group_size)):
+            if group_idx < start_group_idx:
+                continue
             end = min(start + batch_group_size, len(data_batches))
             batch_group = data_batches[start:end]
             group_save_path = save_path

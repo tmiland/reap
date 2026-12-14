@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+import sys
 from dataclasses import dataclass
 from typing import Any, Optional
 
@@ -155,6 +157,12 @@ def update_pruning_state(
     )
 
     device = pruning_batch.activations.device
+
+    # DEBUG: Verify update_pruning_state is being called
+    import os
+    if os.environ.get("REAP_DEBUG_NAN"):
+        print(f"DEBUG: update_pruning_state called, device={device}", file=sys.stderr)
+
     layer_state["total_tokens"] += pruning_batch.num_tokens
     layer_state["expert_frequency"] += pruning_batch.expert_frequency.to("cpu", torch.long)
     layer_state["pairwise_expert_frequency"] += pruning_batch.pairwise_expert_frequency.to(
@@ -172,6 +180,15 @@ def update_pruning_state(
     routing_weights = F.softmax(pruning_batch.router_logits, dim=1, dtype=torch.float).to(
         device
     )
+
+    # DEBUG: Check routing_weights after softmax
+    import os
+    if os.environ.get("REAP_DEBUG_NAN"):
+        if torch.isnan(routing_weights).any():
+            print(f"WARNING: routing_weights has NaN after softmax", file=sys.stderr)
+        if torch.isinf(routing_weights).any():
+            print(f"WARNING: routing_weights has inf after softmax", file=sys.stderr)
+
     if renormalize_router_weights and pruning_batch.selected_experts.numel() > 0:
         topk_weights = torch.gather(
             routing_weights,
@@ -190,7 +207,22 @@ def update_pruning_state(
 
         selected_activations = pruning_batch.activations[i, active_mask, :]
         active_router_weights = routing_weights[active_mask, i]
+
+        # DEBUG: Check selected_activations and active_router_weights
+        import os
+        if os.environ.get("REAP_DEBUG_NAN"):
+            if torch.isnan(selected_activations).any():
+                print(f"WARNING: selected_activations has NaN for expert {i}", file=sys.stderr)
+            if torch.isnan(active_router_weights).any():
+                print(f"WARNING: active_router_weights has NaN for expert {i}", file=sys.stderr)
+
         ean_norm = torch.linalg.norm(selected_activations, dim=-1)
+
+        # DEBUG: Check ean_norm
+        if os.environ.get("REAP_DEBUG_NAN"):
+            if torch.isnan(ean_norm).any():
+                print(f"WARNING: ean_norm has NaN for expert {i}", file=sys.stderr)
+
         ean_sum[i] = ean_norm.sum().to(device)
         ean_mean[i] = ean_norm.mean().to(device)
         weighted_expert_frequency_sum[i] = active_router_weights.sum().to(device)
@@ -201,16 +233,60 @@ def update_pruning_state(
         if selected_activations_max > layer_state["max_activations"][i]:
             layer_state["max_activations"][i] = selected_activations_max
 
+    # DEBUG: Check for NaN before accumulation
+    import os
+    if os.environ.get("REAP_DEBUG_NAN"):
+        if torch.isnan(ean_sum).any():
+            print(f"WARNING: ean_sum has NaN before accumulation", file=sys.stderr)
+        if torch.isnan(weighted_ean_sum).any():
+            print(f"WARNING: weighted_ean_sum has NaN before accumulation", file=sys.stderr)
+        if torch.isnan(weighted_expert_frequency_sum).any():
+            print(f"WARNING: weighted_expert_frequency_sum has NaN before accumulation", file=sys.stderr)
+        if torch.isnan(layer_state["ean_sum"]).any():
+            print(f"WARNING: layer_state['ean_sum'] has NaN before accumulation", file=sys.stderr)
+
+    # DEBUG: Check inputs to accumulation
+    import os
+    if os.environ.get("REAP_DEBUG_NAN"):
+        if torch.isnan(ean_sum).any():
+            print(f"WARNING: ean_sum input to accumulation has NaN", file=sys.stderr)
+        if torch.isnan(weighted_ean_sum).any():
+            print(f"WARNING: weighted_ean_sum input to accumulation has NaN", file=sys.stderr)
+        if torch.isnan(weighted_expert_frequency_sum).any():
+            print(f"WARNING: weighted_expert_frequency_sum input to accumulation has NaN", file=sys.stderr)
+
     layer_state["ean_sum"] += ean_sum.to(device="cpu")
+    
+    # DEBUG: Check after ean_sum accumulation
+    if os.environ.get("REAP_DEBUG_NAN"):
+        if torch.isnan(layer_state["ean_sum"]).any():
+            print(f"WARNING: layer_state['ean_sum'] has NaN AFTER accumulation", file=sys.stderr)
+    
     layer_state["ean_mean"].update(
         ean_mean.to("cpu"), pruning_batch.expert_frequency.to("cpu")
     )
     layer_state["weighted_ean_sum"] += weighted_ean_sum.to(device="cpu")
+    
+    # DEBUG: Check after weighted_ean_sum accumulation
+    if os.environ.get("REAP_DEBUG_NAN"):
+        if torch.isnan(layer_state["weighted_ean_sum"]).any():
+            print(f"WARNING: layer_state['weighted_ean_sum'] has NaN AFTER accumulation", file=sys.stderr)
+    
     layer_state["reap"].update(
         reap.to("cpu"), pruning_batch.expert_frequency.to("cpu")
     )
     layer_state["weighted_expert_frequency_sum"] += weighted_expert_frequency_sum.to(
         device="cpu"
     )
+    
+    # DEBUG: Check after weighted_expert_frequency_sum accumulation
+    if os.environ.get("REAP_DEBUG_NAN"):
+        if torch.isnan(layer_state["weighted_expert_frequency_sum"]).any():
+            print(f"WARNING: layer_state['weighted_expert_frequency_sum'] has NaN AFTER accumulation", file=sys.stderr)
+
+    # DEBUG: Check for GPU errors after accumulation (synchronize surfaces sticky errors)
+    if os.environ.get("REAP_DEBUG_NAN"):
+        if device.type == "cuda":
+            torch.cuda.synchronize()
 
     return pruning_batch

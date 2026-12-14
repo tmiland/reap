@@ -200,6 +200,7 @@ def record_activations_layerwise(
         data_batches=data_batches,
         save_path=save_path,
         batch_group_size=layerwise_args.batch_group_size,
+        resume=layerwise_args.resume,
     )
 
     # Save complete state

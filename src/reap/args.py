@@ -498,6 +498,7 @@ class PruneArgs:
                 "weighted_ean_sum_l2",
                 "reap",
                 "reap_l2",
+                "gld_reap",
                 "max_activations"
             ]
         },
@@ -551,6 +552,17 @@ class LayerwiseArgs:
             "help": (
                 "Whether to save intermediate results after each block during layerwise "
                 "calibration. Useful for debugging and recovery."
+            )
+        },
+    )
+    resume: bool = field(
+        default=False,
+        metadata={
+            "help": (
+                "Resume layerwise calibration from the last fully-completed batch "
+                "group's saved intermediate state, skipping already-complete groups. "
+                "Requires --save_intermediate. Use with a retry wrapper to push "
+                "through non-deterministic GPU stalls/errors."
             )
         },
     )
