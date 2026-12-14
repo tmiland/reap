@@ -741,6 +741,7 @@ def main():
         obs_args,
         merge_args,
     )
+    final_model_dir = merged_model_dir  # may be updated if post-merge prune runs
     if (
         merged_model_dir.exists()
         and list(merged_model_dir.glob("*.safetensors"))
@@ -819,6 +820,79 @@ def main():
                     f"Source file {source_file} does not exist. Cannot copy to {target_file}."
                 )
 
+        # --- Post-merge prune (merge-then-prune) ---
+        if merge_args.prune_after_merge:
+            logger.info("Running post-merge prune step on merged model...")
+            from types import SimpleNamespace
+            from reap.prune import prune as prune_fn, get_pruned_model_dir
+
+            # Re-observe the merged model to get fresh activation data
+            post_merge_results_dir = results_dir / "post_merge_observer"
+            post_merge_results_dir.mkdir(parents=True, exist_ok=True)
+            _saved_overwrite = obs_args.overwrite_observations
+            obs_args.overwrite_observations = True
+            try:
+                merged_observer_data = record_activations(
+                    model,
+                    tokenizer,
+                    reap_args,
+                    model_args,
+                    ds_args,
+                    obs_args,
+                    post_merge_results_dir,
+                )
+            finally:
+                obs_args.overwrite_observations = _saved_overwrite
+
+            # Determine target expert count for post-merge prune
+            first_layer = next(iter(cluster_labels))
+            merged_expert_count = len(cluster_labels[first_layer].unique())
+            if merge_args.post_merge_n_experts_to_keep is not None:
+                n_experts_to_prune = (
+                    merged_expert_count - merge_args.post_merge_n_experts_to_keep
+                )
+            elif cluster_args.compression_ratio is not None:
+                n_experts_to_prune = int(
+                    merged_expert_count * cluster_args.compression_ratio
+                )
+            else:
+                raise ValueError(
+                    "post_merge_n_experts_to_keep or compression_ratio must be set "
+                    "for the post-merge prune step."
+                )
+            if n_experts_to_prune <= 0:
+                logger.info(
+                    f"Post-merge prune: n_experts_to_prune={n_experts_to_prune} <= 0, "
+                    "skipping (merged model already at/below target)."
+                )
+            else:
+                prune_args_ns = SimpleNamespace(
+                    prune_method=merge_args.post_merge_prune_method,
+                    perserve_super_experts=False,
+                    perserve_outliers=False,
+                    overwrite_pruned_model=True,
+                )
+                pruned_model_dir = get_pruned_model_dir(
+                    results_dir,
+                    n_experts_to_prune,
+                    merged_expert_count,
+                    prune_args_ns,
+                    reap_args.seed,
+                    obs_args.renormalize_router_weights,
+                    name_prefix="post_merge_",
+                )
+                prune_fn(
+                    merged_observer_data,
+                    model,
+                    prune_args_ns,
+                    n_experts_to_prune,
+                    pruned_model_dir,
+                )
+                final_model_dir = pruned_model_dir
+                logger.info(
+                    f"Post-merge prune complete. Pruned model saved to {pruned_model_dir}."
+                )
+
     # eval
     if reap_args.do_eval:
         remove_hook_from_module(model, recurse=True)
@@ -828,8 +902,8 @@ def main():
         del cluster_labels
         torch.cuda.empty_cache()
         gc.collect()
-        model_args.model_name = merged_model_dir
-        run_evaluate(model_args, merged_model_dir / "eval", eval_args, reap_args.seed)
+        model_args.model_name = final_model_dir
+        run_evaluate(model_args, final_model_dir / "eval", eval_args, reap_args.seed)
 
 
 if __name__ == "__main__":

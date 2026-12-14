@@ -359,6 +359,44 @@ class MergeArgs:
             )
         },
     )
+    prune_after_merge: bool = field(
+        default=False,
+        metadata={
+            "help": (
+                "Whether to run a prune step after merging (merge-then-prune). "
+                "Re-observes the merged model and prunes to a target expert count."
+            )
+        },
+    )
+    post_merge_prune_method: str = field(
+        default="reap",
+        metadata={
+            "help": "Pruning criterion for the post-merge prune step.",
+            "choices": [
+                "frequency",
+                "ean_ca",
+                "ean_sum",
+                "ean_mean",
+                "weighted_frequency_sum",
+                "weighted_ean_sum",
+                "weighted_ean_sum_l2",
+                "reap",
+                "reap_l2",
+                "gld_reap",
+                "max_activations",
+                "aimer",
+            ],
+        },
+    )
+    post_merge_n_experts_to_keep: int | None = field(
+        default=None,
+        metadata={
+            "help": (
+                "Number of experts to keep after the post-merge prune step. "
+                "If None, uses --compression-ratio relative to the merged expert count."
+            )
+        },
+    )
 
 @dataclass
 class KdArgs:
