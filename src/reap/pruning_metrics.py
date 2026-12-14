@@ -63,6 +63,11 @@ def initialize_pruning_state(
     layer_state["max_activations"] = torch.zeros(
         (num_experts,), device=device, dtype=torch.float32, requires_grad=False
     )
+    # MAPLE criterion: frequency × sqrt(mean squared activation energy)
+    # Accumulates sum of squared L2 norms per expert (mean_energy × frequency)
+    layer_state["maple_energy_sum"] = torch.zeros(
+        (num_experts,), device=device, dtype=torch.float64, requires_grad=False
+    )
     return layer_state
 
 
@@ -176,6 +181,7 @@ def update_pruning_state(
     weighted_expert_frequency_sum = torch.zeros(
         num_experts, device=device, dtype=torch.float64
     )
+    maple_energy_sum = torch.zeros(num_experts, device=device, dtype=torch.float64)
 
     routing_weights = F.softmax(pruning_batch.router_logits, dim=1, dtype=torch.float).to(
         device
@@ -228,6 +234,8 @@ def update_pruning_state(
         weighted_expert_frequency_sum[i] = active_router_weights.sum().to(device)
         weighted_ean_sum[i] = (ean_norm * active_router_weights).sum().to(device)
         reap[i] = (ean_norm * active_router_weights).mean().to(device)
+        # MAPLE criterion: accumulate sum of squared L2 norms (energy)
+        maple_energy_sum[i] = (ean_norm ** 2).sum().to(device)
 
         selected_activations_max = selected_activations.max().to(device="cpu")
         if selected_activations_max > layer_state["max_activations"][i]:
@@ -278,6 +286,8 @@ def update_pruning_state(
     layer_state["weighted_expert_frequency_sum"] += weighted_expert_frequency_sum.to(
         device="cpu"
     )
+    # MAPLE criterion: accumulate energy (sum of squared L2 norms)
+    layer_state["maple_energy_sum"] += maple_energy_sum.to(device="cpu")
     
     # DEBUG: Check after weighted_expert_frequency_sum accumulation
     if os.environ.get("REAP_DEBUG_NAN"):

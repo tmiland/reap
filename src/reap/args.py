@@ -385,6 +385,7 @@ class MergeArgs:
                 "gld_reap",
                 "max_activations",
                 "aimer",
+                "maple",
             ],
         },
     )
@@ -538,7 +539,8 @@ class PruneArgs:
                 "reap_l2",
                 "gld_reap",
                 "max_activations",
-                "aimer"
+                "aimer",
+                "maple"
             ]
         },
     )

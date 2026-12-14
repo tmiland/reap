@@ -111,6 +111,15 @@ def prune(
             moe = get_moe(model, layer)
             aimer_scores = compute_aimer_scores(moe, model_attrs)
             _, experts_to_prune = torch.topk(aimer_scores, n_experts_to_prune, largest=False)
+        elif prune_args.prune_method == "maple":
+            # MAPLE: Manifold-Activated Pruning of Latent Experts
+            # Score = frequency × sqrt(mean squared activation energy)
+            # = sqrt(frequency × sum_of_squared_norms) with epsilon for stability
+            freq = observer_data[layer]["expert_frequency"].to(model.device, dtype=torch.float32)
+            energy = observer_data[layer]["maple_energy_sum"].to(model.device, dtype=torch.float32)
+            # MAPLE score: freq * sqrt(energy / freq + eps) = sqrt(freq * (energy + eps*freq))
+            maple_scores = torch.sqrt(freq * (energy + 1e-8 * freq))
+            _, experts_to_prune = torch.topk(maple_scores, n_experts_to_prune, largest=False)
         else:
             prune_method = prune_args.prune_method
             if prune_method == "frequency":
